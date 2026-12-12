@@ -1,3 +1,4 @@
+import json
 from typing import List
 
 from .guild import Guild
@@ -36,24 +37,24 @@ class User:
 
 class SelfUserInfo:
     def __init__(self, json_data):
-        self.local_message_users = {user_data['id']: User(user_data) for user_data in json_data['users']}
-        self.user_guild_settings = json_data['user_guild_settings']
+        self.local_message_users = {user_data['id']: User(user_data) for user_data in json_data.get('users', [])}
+        self.user_guild_settings = json_data.get('user_guild_settings')
         self_user = json_data['user']
-        self.is_verified: bool = self_user['verified']
+        self.is_verified: bool = self_user.get('verified', False)
         self.user_id: str = self_user['id']
         self.username: str = self_user['username']
-        self.is_nitro: bool = self_user['premium']
-        self.phone: str = self_user['phone']
-        self.email: str = self_user['email']
-        self.global_name: str = self_user['global_name']
-        self.relationships = json_data['relationships']
+        self.is_nitro: bool = self_user.get('premium', False)
+        self.phone: str = self_user.get('phone')
+        self.email: str = self_user.get('email')
+        self.global_name: str = self_user.get('global_name')
+        self.relationships = json_data.get('relationships', [])
         self.friends_id: List[str] = []
 
         for relationship_data in self.relationships:
-            if relationship_data['type'] == 1:
+            if relationship_data.get('type') == 1:
                 self.friends_id.append(relationship_data['id'])
 
-        self.merged_members = json_data['merged_members']
+        self.merged_members = json_data.get('merged_members', [])
         """
         'merged_members': [
             [
@@ -79,9 +80,14 @@ class SelfUserInfo:
             
         ]
         """
-        self.guilds = {guild_data['id']: Guild(guild_data) for guild_data in json_data['guilds']}
-        self.regions: List[str] = json_data['geo_ordered_rtc_regions']
+        self.guilds = {guild_data['id']: Guild(guild_data) for guild_data in json_data.get('guilds', [])}
+        self.regions: List[str] = json_data.get('geo_ordered_rtc_regions', [])
         self.session_id = json_data['session_id']
+        self.auth_token = json_data.get('auth_token')
+        self.resume_gateway_url = json_data.get('resume_gateway_url')
 
-        with open(f"user_info_{self.user_id}.json", "w", encoding="utf-8") as writer:
-            writer.write(str(json_data))
+        try:
+            with open(f"user_info_{self.user_id}.json", "w", encoding="utf-8") as writer:
+                json.dump(json_data, writer, ensure_ascii=False)
+        except OSError:
+            pass
