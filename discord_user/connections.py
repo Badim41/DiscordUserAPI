@@ -194,6 +194,7 @@ class ConnectionState:
         self._last_time_spent: float = time.monotonic()
         self._last_ack: float = time.monotonic()
         self._should_reconnect: bool = True
+        self._use_curl_ws: bool = HAS_CURL_CFFI and CurlAsyncSession is not None
 
         if not HAS_CURL_CFFI:
             msg = (
@@ -407,21 +408,32 @@ class ConnectionState:
             self.websocket = None
 
     async def _connect_curl(self, uri: str) -> None:
-        session_kwargs: Dict[str, Any] = {"impersonate": self._impersonate}
+        session_kwargs: Dict[str, Any] = {
+            "impersonate": self._impersonate,
+            "default_headers": False,
+        }
+        sig_init = inspect.signature(CurlAsyncSession.__init__).parameters
         if self._proxy_uri:
-            sig_init = inspect.signature(CurlAsyncSession.__init__).parameters
             if "proxies" in sig_init or "proxy" not in sig_init:
                 session_kwargs["proxies"] = {"http": self._proxy_uri, "https": self._proxy_uri}
             else:
                 session_kwargs["proxy"] = self._proxy_uri
 
-        async with CurlAsyncSession(**session_kwargs) as session:
+        try:
+            session = CurlAsyncSession(**session_kwargs)
+        except TypeError:
+            session_kwargs.pop("default_headers", None)
+            session = CurlAsyncSession(**session_kwargs)
+
+        async with session:
             ws_kwargs: Dict[str, Any] = {"headers": self._ws_headers}
             sig_ws = inspect.signature(session.ws_connect).parameters
             if "max_message_size" in sig_ws:
                 ws_kwargs["max_message_size"] = 64 * 1024 * 1024
             if "timeout" in sig_ws:
                 ws_kwargs["timeout"] = 30.0
+            if "default_headers" in sig_ws:
+                ws_kwargs["default_headers"] = False
 
             ws_conn = session.ws_connect(uri, **ws_kwargs)
             if hasattr(ws_conn, "__aenter__"):
@@ -454,13 +466,24 @@ class ConnectionState:
                     if self._proxy_uri
                     else f"Connecting to {uri} without proxy"
                 )
-                if HAS_CURL_CFFI and CurlAsyncSession is not None:
-                    await self._connect_curl(uri)
+                if self._use_curl_ws and CurlAsyncSession is not None:
+                    try:
+                        await self._connect_curl(uri)
+                    except CurlError as e:
+                        if "403" in str(e) or "Refused WebSockets upgrade" in str(e):
+                            _log.warning(
+                                "curl_cffi WebSocket получил 403 при апгрейде; переключаемся на aiohttp "
+                                "(для корректного TLS WebSocket обновите curl_cffi: pip install -U curl_cffi)."
+                            )
+                            self._use_curl_ws = False
+                            await self._connect_aiohttp(uri)
+                        else:
+                            raise
                 else:
                     await self._connect_aiohttp(uri)
             except (InvalidTokenError, DiscordUserException, asyncio.CancelledError):
                 raise
-            except (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, CurlError) as e:
+            except (aiohttp.ClientError, CurlError) as e:
                 _log.error(f"Connection error: {e}")
             except Exception as e:
                 _log.error(f"Unexpected error: {e}")

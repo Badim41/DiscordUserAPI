@@ -65,15 +65,31 @@ class Client:
         if discord_headers is not None:
             self._discord_headers = dict(discord_headers)
         else:
-            default_ua = (device or {}).get("browser_user_agent") or DEFAULT_USER_AGENT
-            self._discord_headers = {
-                "accept": "*/*",
-                "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-                "origin": "https://discord.com",
-                "pragma": "no-cache",
-                "priority": "u=1, i",
-                "user-agent": default_ua,
-            }
+            dev_os = (device or {}).get("os")
+            if dev_os == "Android":
+                default_ua = f"Discord-Android/{(device or {}).get('client_build_number', 321015)};RNA"
+                self._discord_headers = {
+                    "accept": "*/*",
+                    "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "user-agent": default_ua,
+                }
+            elif dev_os == "iOS":
+                default_ua = f"Discord/{(device or {}).get('client_build_number', 96963)} CFNetwork/1568.300.101 Darwin/24.2.0"
+                self._discord_headers = {
+                    "accept": "*/*",
+                    "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "user-agent": default_ua,
+                }
+            else:
+                default_ua = (device or {}).get("browser_user_agent") or DEFAULT_USER_AGENT
+                self._discord_headers = {
+                    "accept": "*/*",
+                    "accept-language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "origin": "https://discord.com",
+                    "pragma": "no-cache",
+                    "priority": "u=1, i",
+                    "user-agent": default_ua,
+                }
 
         auth_in_headers = get_header_ci(self._discord_headers, "authorization")
         if secret_token:
@@ -224,9 +240,9 @@ class Client:
                 self._emit_warning(
                     f"Несовпадение версий браузера: user-agent Chrome/{ua_major} != sec-ch-ua v=\"{ch_major}\"."
                 )
-            if self._device.get("os") in ("Android", "iOS") and ua and "Chrome/" in ua:
+            if self._ws_device.get("os") in ("Android", "iOS") and ua and "Chrome/" in ua:
                 self._emit_warning(
-                    f"Профиль device={self._device.get('os')} конфликтует с браузерным user-agent ({ua})."
+                    f"Профиль x-super-properties/device ({self._ws_device.get('os')}) конфликтует с браузерным user-agent ({ua})."
                 )
 
         self._last_validated_headers_sig = tuple(
@@ -235,13 +251,26 @@ class Client:
 
     def _build_ws_headers(self) -> Dict[str, str]:
         ws_headers: Dict[str, str] = {}
-        for name in ("origin", "user-agent", "accept-language", "cache-control", "pragma"):
-            val = get_header_ci(self._discord_headers, name)
+        canonical_names = (
+            ("pragma", "Pragma"),
+            ("cache-control", "Cache-Control"),
+            ("user-agent", "User-Agent"),
+            ("origin", "Origin"),
+            ("accept-language", "Accept-Language"),
+        )
+        for lower_name, title_name in canonical_names:
+            val = get_header_ci(self._discord_headers, lower_name)
             if val:
-                ws_headers[name] = val
-        ws_headers.setdefault("origin", "https://discord.com")
-        ws_headers.setdefault("cache-control", "no-cache")
-        ws_headers.setdefault("pragma", "no-cache")
+                ws_headers[title_name] = val
+
+        ws_headers.setdefault("Pragma", "no-cache")
+        ws_headers.setdefault("Cache-Control", "no-cache")
+        ws_headers.setdefault("Accept-Encoding", "gzip, deflate, br")
+
+        ua = ws_headers.get("User-Agent", "")
+        is_browser_ws = self._ws_device.get("browser") in ("Chrome", "Discord Client") or "Chrome/" in ua
+        if is_browser_ws:
+            ws_headers.setdefault("Origin", "https://discord.com")
         return ws_headers
 
     def _prepare_rest_headers(self, has_body: bool = True, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
