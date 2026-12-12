@@ -62,25 +62,40 @@ class _WsWrapper:
         async with self._send_lock:
             if self.is_curl:
                 payload = json.dumps(data, ensure_ascii=False)
-                if hasattr(self.raw_ws, "send_str"):
+                if hasattr(self.raw_ws, "send_str") and inspect.iscoroutinefunction(self.raw_ws.send_str):
                     await self.raw_ws.send_str(payload)
-                elif hasattr(self.raw_ws, "send"):
+                elif hasattr(self.raw_ws, "asend"):
+                    if CurlWsFlag is not None:
+                        await self.raw_ws.asend(payload.encode("utf-8"), flags=CurlWsFlag.TEXT)
+                    else:
+                        await self.raw_ws.asend(payload.encode("utf-8"))
+                elif inspect.iscoroutinefunction(getattr(self.raw_ws, "send", None)):
                     if CurlWsFlag is not None:
                         await self.raw_ws.send(payload.encode("utf-8"), flags=CurlWsFlag.TEXT)
                     else:
                         await self.raw_ws.send(payload.encode("utf-8"))
                 else:
-                    await self.raw_ws.asend(payload.encode("utf-8"))
+                    fn = self.raw_ws.send
+                    res = (
+                        fn(payload.encode("utf-8"), flags=CurlWsFlag.TEXT)
+                        if CurlWsFlag is not None
+                        else fn(payload.encode("utf-8"))
+                    )
+                    if inspect.isawaitable(res):
+                        await res
             else:
                 await self.raw_ws.send_json(data)
 
     async def recv_frame(self) -> Tuple[str, Any, Any]:
         if self.is_curl:
             try:
-                if hasattr(self.raw_ws, "recv"):
+                if hasattr(self.raw_ws, "arecv"):
+                    payload, flags = await self.raw_ws.arecv()
+                elif inspect.iscoroutinefunction(getattr(self.raw_ws, "recv", None)):
                     payload, flags = await self.raw_ws.recv()
                 else:
-                    payload, flags = await self.raw_ws.arecv()
+                    res = self.raw_ws.recv()
+                    payload, flags = (await res) if inspect.isawaitable(res) else res
             except WebSocketClosed as exc:
                 self._closed = True
                 code = getattr(exc, "code", None) or getattr(self.raw_ws, "close_code", None)
@@ -96,6 +111,10 @@ class _WsWrapper:
                 self._closed = True
                 code = getattr(self.raw_ws, "close_code", None)
                 reason = getattr(self.raw_ws, "close_reason", "")
+                if code is None and isinstance(payload, (bytes, bytearray)) and len(payload) >= 2:
+                    code = int.from_bytes(payload[:2], "big")
+                    if not reason and len(payload) > 2:
+                        reason = payload[2:].decode("utf-8", errors="replace")
                 return ("CLOSE", code, reason)
             if CurlWsFlag is not None and (flags & CurlWsFlag.BINARY):
                 return ("BINARY", bytes(payload), None)
@@ -122,7 +141,16 @@ class _WsWrapper:
         self._closed = True
         try:
             if self.is_curl:
-                await self.raw_ws.close(code, reason.encode("utf-8"))
+                reason_bytes = reason.encode("utf-8")
+                close_fn = getattr(self.raw_ws, "aclose", None) or getattr(self.raw_ws, "close", None)
+                if close_fn is None:
+                    return
+                try:
+                    res = close_fn(code, reason_bytes)
+                except TypeError:
+                    res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
             else:
                 await self.raw_ws.close(code=code, message=reason.encode("utf-8"))
         except Exception:
@@ -382,9 +410,9 @@ class ConnectionState:
         session_kwargs: Dict[str, Any] = {"impersonate": self._impersonate}
         if self._proxy_uri:
             sig_init = inspect.signature(CurlAsyncSession.__init__).parameters
-            if "proxies" in sig_init:
+            if "proxies" in sig_init or "proxy" not in sig_init:
                 session_kwargs["proxies"] = {"http": self._proxy_uri, "https": self._proxy_uri}
-            elif "proxy" in sig_init:
+            else:
                 session_kwargs["proxy"] = self._proxy_uri
 
         async with CurlAsyncSession(**session_kwargs) as session:
@@ -395,9 +423,18 @@ class ConnectionState:
             if "timeout" in sig_ws:
                 ws_kwargs["timeout"] = 30.0
 
-            async with session.ws_connect(uri, **ws_kwargs) as raw_ws:
+            ws_conn = session.ws_connect(uri, **ws_kwargs)
+            if hasattr(ws_conn, "__aenter__"):
+                async with ws_conn as raw_ws:
+                    self.websocket = _WsWrapper(raw_ws, is_curl=True)
+                    await self._run_session(self.websocket)
+            else:
+                raw_ws = await ws_conn
                 self.websocket = _WsWrapper(raw_ws, is_curl=True)
-                await self._run_session(self.websocket)
+                try:
+                    await self._run_session(self.websocket)
+                finally:
+                    await self.websocket.close()
 
     async def _connect_aiohttp(self, uri: str) -> None:
         session_timeout = aiohttp.ClientTimeout(total=None, connect=30)
